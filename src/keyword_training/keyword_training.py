@@ -7,7 +7,7 @@ import torch.nn as nn
 # turning the 1D waveform tensor into a mel spectogram
 
 class CustomRobotKWS(Dataset):
-    def __init__(self, data_dir, sample_rate, n_mels=64, n_classes=2):
+    def __init__(self, data_dir, n_mels=64, n_classes=2):
         super.__init__()
 
         mel_spectogram = torchaudio.transforms.MelSpectrogram(
@@ -49,6 +49,23 @@ class CustomRobotKWS(Dataset):
         x = self.conv2(x)
         x = self.gap(x)
         x = x.view(x.size(0), -1)
+
+        return x
+
+if __name__ == '__main__':
+    model = CustomRobotKWS(data_dir='model_data', n_mels=40, n_classes=2)
+
+    # parameter count 
+
+    n_params = (p.numel() for p in model.parameters())
+    print(f'number of parameters: {n_params}')
+
+    model_size_mb = n_params * 4 / (1024**2)
+
+    print(f'model size is {model_size_mb} MB. ')
+
+
+
 
 
     
