@@ -69,8 +69,6 @@ moving_towards_object_mode = False
 approaching_phase_type = None
 
 
-
-
 arduino_write_block = threading.Lock()
 
 state_lock = threading.Lock()
@@ -84,9 +82,6 @@ latest_face_embedding = None
 pending_greeting = None
 people_greeted_this_session = set()
 face_state_lock = threading.Lock()
-
-
-cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
 
 if not os.path.exists('output_frames'):
     os.makedirs('output_frames')
@@ -134,37 +129,36 @@ def find_arduino():
     for port in ports:
         # Check if 'arduino' is in the description (case-insensitive)
         if "arduino" in port.description.lower():
-            print(f"✅ Arduino found on port: {port.device} ({port.description})")
+            print(f"Arduino found on port: {port.device} ({port.description})")
             return port.device
             
-    print("❌ No Arduino detected. Check your USB connection.")
+    print("No Arduino detected. Check your USB connection.")
     return None
 
 arduino_port = find_arduino()
 
 # arduino_port = recognize_arduino_port()
 
-# port = "/dev/ttyACM0"
+# port = "/dev/ttyACM0"    # to be used on raspberry pi or jetson orin nano
     
 arduino = serial.Serial(port="COM3", baudrate=9600, timeout=0.1)
+arduino.reset_input_buffer()
+
+deadline = time.time() + 10
+while time.time() < deadline:
+    if arduino.readline(errors = "ignore").strip() == "READY":
+        break
+else:
+    raise RuntimeError("Arduino was not ready to recieve or send commands")
+
 
 def send_turning_message_to_arduino(delta_angle):
-    global turning_in_progress
-    with face_state_lock:
-        if turning_in_progress: 
-            return False # this is to avoid sending multiple turning commands to the Arduino while it is still processing a previous one
-        turning_in_progress = True
     with arduino_write_block:
         arduino.write(f"TURN {delta_angle:.2f} degrees\n".encode('utf-8'))
     print(f"Sent message to turn {delta_angle:.2f} degrees to Arduino")
     return True 
 
 def send_distance_message_to_arduino(distance):
-    global moving_forward_in_progress
-    with face_state_lock:
-        if moving_forward_in_progress:
-            return False # this is to avoid sending multiple moving forward commands to the Arduino while it is still processing a previous one
-        moving_forward_in_progress = True
     with arduino_write_block:
         arduino.write(f"GO FORWARD {distance:.2f} cm\n".encode('utf-8'))
     print(f"Sent message to go forward {distance:.2f} cm to Arduino")
@@ -188,19 +182,18 @@ def read_message_from_arduino():
             if response == 'DONE TURNING':
                 with face_state_lock:
                     turning_in_progress = False
-                    if approaching_phase_type == 'turning':
+                    if approaching_phase_type == 'turning_lock':
                         approaching_phase_type = 'moving'
             elif response == 'DONE MOVING FORWARD':
                 with face_state_lock:
                     moving_forward_in_progress = False
-                    if approaching_phase_type == 'moving':
+                    if approaching_phase_type == 'moving_lock':
                         approaching_phase_type = None
                     
             elif response.startswith("TARGET") or response.startswith("YAW"):
                 print(f"Arduino response: {response}")
         except Exception as e:
             print(f"Error reading from Arduino: {e}")
-
 
 arduino_reader_thread = threading.Thread(target=read_message_from_arduino, daemon=True)
 arduino_reader_thread.start()
@@ -386,6 +379,7 @@ def camera_loop(model, name_queue):
     global angle_x
     global turning_in_progress, turning_to_face_object_mode
     global moving_forward_in_progress, moving_towards_object_mode
+    global approaching_phase_type
 
     os.makedirs(f'output_frames/objects', exist_ok=True)
     os.makedirs(f'output_frames/faces', exist_ok=True)
@@ -469,6 +463,8 @@ def camera_loop(model, name_queue):
 
             results = model(color_image, stream=False)
 
+            nearest_object = None
+
             for r in results:
                 boxes = r.boxes.xyxy.cpu().numpy()
                 classes = r.boxes.cls.cpu().numpy()
@@ -489,34 +485,53 @@ def camera_loop(model, name_queue):
 
                         distance = depth_frame.get_distance(center_x, center_y) * 100
 
-                        # dealing with the two moving states of the robot for object hunting given the object detection loop 
+                        if distance <= 0:
+                            continue
 
-                        with face_state_lock:
-                            phase = approaching_phase_type
-                        if approaching_phase_type == 'turning':
-                            send_turning_message_to_arduino(angle_x)
-                            print(f"turn {angle_x} degrees")
-                            break # once an object is detected and the robot is turning, break out of the loop to avoid sending multiple commands
-
-                        elif approaching_phase_type == 'moving':
-                            send_distance_message_to_arduino(distance)
-                            print(f"continue straight {distance} cm")
-                            break # once an object is detected and the robot is moving forward, break out of the loop to avoid sending multiple commands
+                        if nearest_object is None or distance < nearest_object["distance"]:
+                            nearest_object = {"angle": angle_x, "distance": distance}
 
                         object_crop = color_image[int(x1) : int(x2), int(y1) : int(y2)]
 
                         cv2.putText(color_image, f"{class_name} {conf:.2f} {angle_x:.3f} deg {distance:.2f} cm", (int(x1), int(y1 - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2) 
                         center_x = (x1 + x2) // 2
                         center_y = (y1 + y2) // 2
-                        cv2.imshow("Object Detection", color_image)
+            
+            cv2.imshow("Object Detection", color_image)
 
+            # dealing with the two moving states of the robot for object hunting given the object detection loop 
+
+            if nearest_object is not None:
+                action = None
+                with face_state_lock:
+                    if approaching_phase_type == "turning":
+                        approaching_phase_type = "turning_lock"
+                        action = ('turn', nearest_object["angle"])
+                        print(f"turn {action[1]} degrees")
+                    elif approaching_phase_type == "moving":
+                        approaching_phase_type = "moving_lock"
+                        action = ('move', nearest_object["distance"])
+                        print(f"continue straight {action[1]} cm")
+                if action is not None:
+                    try:
+                        if action[0] == 'turn':
+                            send_turning_message_to_arduino(action[1])
+                        elif action[0] == 'move':
+                            send_distance_message_to_arduino(action[1])
+                    except Exception as e:
+                        print(f"Error: {e}")
+                        if action[0] == 'turn':
+                            approaching_phase_type = 'turning'
+                        else:
+                            approaching_phase_type = 'moving'
+    
 
             x3, y3, x4, y4 = 100, 0, 300, 100
             claw_center_x = (x3 + x4) // 2
             claw_center_y = (y3 + y4) // 2
             cv2.rectangle(color_image, (x3, y3), (x4, y4), (255, 0, 0), 2)
 
-            if cv2.waitKey(1) and 0xff == ord("q"):
+            if cv2.waitKey(1) & 0xFF == ord("q"):
                 break
 
         except Exception as e:
@@ -646,7 +661,6 @@ while True:
                     approaching_phase_type = None
 
             if approaching_phase_type == "turning":
-
                 future = speak("Ok. I will now turn to face the object")
             else:   
                 future = speak("Ok. I will now stop turning to face the object")

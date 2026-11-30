@@ -1,4 +1,5 @@
 #include <Wire.h>
+#include <avr/wdt.h>
 
 const int MPU = 0x68;
 
@@ -12,7 +13,7 @@ float yaw = 0;
 float target_yaw = 0;  // the reference point for the yaw will always be zero 
 float desired_angle_change = 0;
 
-float TURNING_TOLERANCE = 2.0; // how much the robot can deviate from the target angle before it stops turning
+float TURNING_TOLERANCE = 4.0; // how much the robot can deviate from the target angle before it stops turning
 float error = 0; // the difference between the target angle and the current angle
 
 float desired_distance_to_travel = 0; // the distance the robot should travel forward in centimeters
@@ -44,6 +45,17 @@ bool turningDone = false;
 int echoPin = 12;
 int trigPin = 11;
 
+void i2cBusRecovery() {
+  pinMode(A4, INPUT_PULLUP);              // SDA
+  pinMode(A5, OUTPUT);                    // SCL
+  for (uint8_t i = 0; i < 9 && digitalRead(A4) == LOW; i++) {
+    digitalWrite(A5, LOW);  delayMicroseconds(5);
+    digitalWrite(A5, HIGH); delayMicroseconds(5);
+  }
+}
+
+
+
 bool isIMUConnected(byte address) {
   Wire.beginTransmission(address);
   byte error = Wire.endTransmission();
@@ -52,14 +64,21 @@ bool isIMUConnected(byte address) {
 
 
 void setup() {
+
+  wdt_disable();
+  stop_motor();
+
   pinMode(ena, OUTPUT); pinMode(in1, OUTPUT); pinMode(in2, OUTPUT);
   pinMode(in3, OUTPUT); pinMode(in4, OUTPUT); pinMode(enb, OUTPUT);
 
   // pinMode(trigPin, OUTPUT); pinMode(echoPin, INPUT);
 
-  Serial.println("Scanning...");
-
   Wire.begin();
+
+  i2cBusRecovery();
+  #ifdef WIRE_TIMEOUT
+    Wire.setWireTimeout(3000, true);
+  #endif
   Serial.begin(9600);
   while (!Serial);
 
@@ -89,11 +108,15 @@ void setup() {
     Serial.println("IMU is not connected");
   }
 
-
   prev_time = millis();
+
+  wdt_enable(WDTO_500MS);
 }
 
 void loop() {
+
+  wdt_reset(); // if ever the arduino gets stuck, it would get reset
+
   readRawData();
   handleSerialMessage();
 
@@ -103,7 +126,7 @@ void loop() {
   dt = (current_time - prev_time) / 1000.0;
   prev_time = current_time;
 
-  yaw += gz * dt;
+  yaw -= gz * dt;
 
   if (current_time - last_report_time >= REPORT_INTERVAL) {
     Serial.print("YAW:"); Serial.println(yaw);
@@ -111,8 +134,6 @@ void loop() {
 
   } if (robot_state == TURNING) {
     float error = target_yaw - yaw;
-    while (error > 180) error -= 360;   // always turn the short way
-    while (error < -180) error += 360;
 
     if (abs(error) <= TURNING_TOLERANCE) {
       stop_motor();
@@ -120,7 +141,7 @@ void loop() {
       Serial.println("DONE TURNING");
 
     } else {
-      if (error > 0) turnRight(); else turnLeft();
+      if (error > 0) turnLeft(); else turnRight();
     }
 
   // Moving forward logic
@@ -198,6 +219,11 @@ void readRawData() {
   raw_gz = Wire.read() << 8 | Wire.read();
 }
 
+void clampAngle(float angle){
+  while (angle > 180) angle -= 360;   // always turn the short way
+  while (angle < -180) angle += 360;
+}
+
 void handleSerialMessage() {
 
   if(Serial.available() > 0) {
@@ -210,8 +236,6 @@ void handleSerialMessage() {
 
       target_yaw = yaw + desired_angle_change; // Set the target yaw based on the current yaw and the desired change
       
-      while(target_yaw > 180) target_yaw -= 360; // Normalize to [-180, 180]
-      while(target_yaw < -180) target_yaw += 360; // Normalize to [-180, 180]
 
       robot_state = TURNING;
 
