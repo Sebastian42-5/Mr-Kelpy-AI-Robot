@@ -6,4 +6,5 @@ ard.write(b"TURN 90\n")
 t = time.time()
 while time.time() - t < 10:
     line = ard.readline().decode(errors="replace").strip()
-    if line: print(line)
+    if line:
+        print(line)

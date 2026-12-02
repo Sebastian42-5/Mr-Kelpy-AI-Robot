@@ -48,7 +48,7 @@ while True:
             recognizer.adjust_for_ambient_noise(source, duration=0.2)
             audio = recognizer.listen(source, timeout=3, phrase_time_limit=5)
 
-        print("🧠 Recognizing...")
+        print("Recognizing...")
         text = recognizer.recognize_sphinx(audio).lower()
 
         print(f"Heard: {text}")
